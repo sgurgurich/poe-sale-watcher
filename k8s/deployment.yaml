@@ -27,6 +27,8 @@ spec:
               value: "Runes of Aldur"  # exact league name
             - name: POLL_SECONDS
               value: "180"
+            - name: MIN_DIVINE
+              value: "1"           # only alert on sales worth >= this many divine
             # --- from the one-time Secret (kept out of git) ---
             - name: ACCOUNT
               valueFrom: { secretKeyRef: { name: poe-sale-watcher, key: ACCOUNT } }

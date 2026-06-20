@@ -17,6 +17,7 @@ const cfg = {
   tgChat: (process.env.TELEGRAM_CHAT_ID || "").replace(/[^\d-]/g, ""), // tolerate a pasted "Id: 123" prefix
   pollSeconds: Math.max(60, Number(process.env.POLL_SECONDS) || 180),
   contact: process.env.CONTACT || "poe-sale-watcher",   // goes in the User-Agent (GGG asks for one)
+  minDivine: Number(process.env.MIN_DIVINE) || 1,       // only alert on sales worth >= this many divine
   dryRun: process.env.DRY_RUN === "true",
 };
 
@@ -68,7 +69,7 @@ async function searchListings() {
   return { queryId: data.id, ids: Array.isArray(data.result) ? data.result : [] };
 }
 
-// Resolve listing hash-ids → { id, key, name, price } (10 per request, throttled).
+// Resolve listing hash-ids → { id, key, name, amount, currency, price } (10/req, throttled).
 async function fetchDetails(ids, queryId) {
   const out = [];
   for (let i = 0; i < ids.length; i += 10) {
@@ -78,11 +79,54 @@ async function fetchDetails(ids, queryId) {
       if (!r) continue;
       const name = [r.item?.name, r.item?.typeLine || r.item?.baseType].filter(Boolean).join(" ").trim() || "item";
       const p = r.listing?.price;
-      out.push({ id: r.id, key: name, name, price: p ? `${p.amount} ${p.currency}` : "unpriced" });
+      out.push({
+        id: r.id, key: name, name,
+        amount: p?.amount ?? null, currency: p?.currency ?? null,
+        price: p ? `${p.amount} ${p.currency}` : "unpriced",
+      });
     }
     if (i + 10 < ids.length) await sleep(700); // keep under ~2 req/s
   }
   return out;
+}
+
+// ---- exchange rates from poe2scout: currency token -> value in exalted ----
+const RATES = { map: new Map(), at: 0 };
+async function loadRates() {
+  if (cfg.game !== "poe2") return;                       // poe2scout is PoE2-only; PoE1 would need poe.ninja
+  if (RATES.map.size && Date.now() - RATES.at < 3600_000) return; // refresh hourly
+  const realm = "poe2";
+  const L = encodeURIComponent(cfg.league);
+  const h = { headers: { Accept: "application/json", "User-Agent": UA } };
+  try {
+    const cats = await req(`https://poe2scout.com/api/${realm}/Leagues/${L}/Items/Categories`, h);
+    const ids = (cats?.CurrencyCategories || []).map((c) => c.ApiId).filter(Boolean);
+    const m = new Map([["exalted", 1], ["ex", 1]]);
+    for (const cat of ids) {
+      const res = await req(`https://poe2scout.com/api/${realm}/Leagues/${L}/Currencies/ByCategory?Category=${encodeURIComponent(cat)}&PerPage=250&ReferenceCurrency=exalted`, h);
+      for (const it of res?.Items || []) {
+        const price = Number(it.CurrentPrice);
+        if (!isFinite(price)) continue;
+        if (it.ApiId) m.set(String(it.ApiId).toLowerCase(), price);
+        const n = String(it.Text || it.Name || "").toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
+        if (n) { m.set(n, price); m.set(n.split(" ")[0], price); } // "divine orb" -> also "divine"
+      }
+      await sleep(350);
+    }
+    if (m.size > 2) { RATES.map = m; RATES.at = Date.now(); console.log(`rates: ${m.size} keys, 1 divine = ${m.get("divine")} ex`); }
+  } catch (e) { console.warn("rate load failed:", e.message); }
+}
+
+// Convert a listing price to divine equivalent. null = couldn't determine.
+function valueInDivine(amount, currency) {
+  if (amount == null || !currency) return null;
+  const id = String(currency).toLowerCase();
+  if (id === "divine" || id === "div") return amount;
+  const divEx = RATES.map.get("divine");
+  if (!divEx) return null;
+  const curEx = id === "exalted" || id === "ex" ? 1 : RATES.map.get(id);
+  if (curEx == null) return null;
+  return (amount * curEx) / divEx;
 }
 
 async function notify(text, force = false) {
@@ -101,6 +145,7 @@ const known = new Map(); // listing id -> { name, price, key }
 let baseline = true;      // first cycle just records the current market — no alerts
 
 async function cycle() {
+  await loadRates(); // keep exchange rates fresh (hourly)
   const { queryId, ids } = await searchListings();
   const current = new Set(ids);
   const newIds = ids.filter((id) => !known.has(id));
@@ -109,20 +154,28 @@ async function cycle() {
   for (const d of fresh) known.set(d.id, d);
 
   const gone = [...known.keys()].filter((id) => !current.has(id));
-  let alerts = 0;
+  let alerts = 0, skipped = 0;
   for (const id of gone) {
     const info = known.get(id);
     known.delete(id);
     if (!info || newKeys.has(info.key)) continue; // reappeared as a new id → reprice/move, not a sale
-    if (!baseline) { await notify(`💰 <b>Sold / left market</b>\n${escapeHtml(info.name)} — ${escapeHtml(info.price)}`); alerts++; }
+    if (baseline) continue;
+    const div = valueInDivine(info.amount, info.currency);
+    if (div == null || div < cfg.minDivine) { // below threshold or unpriceable → don't ping
+      skipped++;
+      if (div == null) console.log(`  · couldn't value "${info.name}" (${info.price}) — skipped`);
+      continue;
+    }
+    await notify(`💰 <b>Sold / left market</b>\n${escapeHtml(info.name)} — ${escapeHtml(info.price)} (~${div.toFixed(2)} div)`);
+    alerts++;
   }
-  console.log(`[${new Date().toISOString()}] listings=${ids.length} new=${fresh.length} gone=${gone.length} alerts=${alerts}${baseline ? " (baseline)" : ""}`);
+  console.log(`[${new Date().toISOString()}] listings=${ids.length} new=${fresh.length} gone=${gone.length} alerts=${alerts} below-threshold=${skipped}${baseline ? " (baseline)" : ""}`);
   baseline = false;
 }
 
 async function main() {
   console.log(`poe-sale-watcher: ${cfg.game} / ${cfg.league} / ${cfg.account} — polling every ${cfg.pollSeconds}s`);
-  await notify(`👀 Sale watcher online for <b>${escapeHtml(cfg.account)}</b> (${cfg.game}, ${escapeHtml(cfg.league)}).`, true);
+  await notify(`👀 Sale watcher online for <b>${escapeHtml(cfg.account)}</b> (${cfg.game}, ${escapeHtml(cfg.league)}). Alerting on sales ≥ ${cfg.minDivine} div.`, true);
   if (process.env.ONCE === "true") { // single baseline cycle for testing, then exit
     try { await cycle(); } catch (e) { console.error("cycle error:", e.message); }
     return;
