@@ -54,19 +54,43 @@ async function req(url, opts = {}, tries = 4) {
   throw new Error("still rate-limited after retries");
 }
 
-// All of this account's current listings → { queryId, ids[] }.
-async function searchListings() {
-  // Sort most-valuable-first: the trade API returns at most 100 results, so if you
-  // have >100 listings we watch your top 100 by price (the ones worth alerting on)
-  // and avoid cheap listings churning in/out of the window and faking "sold" alerts.
+// One page of the account's listings worth >= minDivine (server-side filtered,
+// normalized across currencies), optionally capped at maxDiv. Sorted desc.
+async function searchPage(maxDiv) {
+  const price = { min: cfg.minDivine, option: "divine" };
+  if (maxDiv != null) price.max = maxDiv;
   const body = {
-    query: { status: { option: "any" }, filters: { trade_filters: { filters: { account: { input: cfg.account } } } } },
+    query: { status: { option: "any" }, filters: { trade_filters: { filters: { account: { input: cfg.account }, price } } } },
     sort: { price: "desc" },
   };
   const data = await req(`${BASE}/search/${encodeURIComponent(cfg.league)}`, {
     method: "POST", headers: headers(true), body: JSON.stringify(body),
   });
-  return { queryId: data.id, ids: Array.isArray(data.result) ? data.result : [] };
+  return { queryId: data.id, ids: Array.isArray(data.result) ? data.result : [], total: data.total ?? null };
+}
+
+// Page through ALL listings >= minDivine (each query caps at 100) by narrowing the
+// max price each round. Fetches details for any new ids. Returns the full id set.
+async function collectListings() {
+  const current = new Set();
+  let maxDiv = null, total = null;
+  for (let round = 0; round < 12; round++) { // hard cap ~1200 listings
+    const page = await searchPage(maxDiv);
+    if (total == null) total = page.total;
+    if (!page.ids.length) break;
+    const newIds = page.ids.filter((id) => !known.has(id));
+    const fresh = newIds.length ? await fetchDetails(newIds, page.queryId) : [];
+    for (const d of fresh) known.set(d.id, d);
+    let added = 0;
+    for (const id of page.ids) if (!current.has(id)) { current.add(id); added++; }
+    if (page.ids.length < 100) break; // last page
+    const vals = page.ids.map((id) => valueInDivine(known.get(id)?.amount, known.get(id)?.currency)).filter((v) => v != null);
+    const pageMin = vals.length ? Math.min(...vals) : null;
+    if (pageMin == null || (maxDiv != null && pageMin >= maxDiv && added === 0)) break; // no progress
+    maxDiv = pageMin;
+    await sleep(700);
+  }
+  return { current, total };
 }
 
 // Resolve listing hash-ids → { id, key, name, amount, currency, price } (10/req, throttled).
@@ -141,35 +165,38 @@ async function notify(text, force = false) {
 
 const escapeHtml = (s) => String(s).replace(/[&<>]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;" }[c]));
 
-const known = new Map(); // listing id -> { name, price, key }
+const known = new Map();  // listing id -> { name, amount, currency, price }
+const misses = new Map(); // listing id -> consecutive polls it's been gone AND name-absent
 let baseline = true;      // first cycle just records the current market — no alerts
+const CONFIRM_POLLS = 2;  // an item must be gone this many polls before we call it sold
 
 async function cycle() {
   await loadRates(); // keep exchange rates fresh (hourly)
-  const { queryId, ids } = await searchListings();
-  const current = new Set(ids);
-  const newIds = ids.filter((id) => !known.has(id));
-  const fresh = newIds.length ? await fetchDetails(newIds, queryId) : [];
-  const newKeys = new Set(fresh.map((d) => d.key));
-  for (const d of fresh) known.set(d.id, d);
+  const { current, total } = await collectListings(); // full ≥minDivine set; details merged into `known`
 
-  const gone = [...known.keys()].filter((id) => !current.has(id));
-  let alerts = 0, skipped = 0;
-  for (const id of gone) {
+  // Names currently listed under ANY id — re-indexing changes a listing's id, so if
+  // the item's name is still present it wasn't sold, just re-indexed/repriced.
+  const currentNames = new Set([...current].map((id) => known.get(id)?.name).filter(Boolean));
+  for (const id of current) misses.delete(id); // present again → reset its miss counter
+
+  let alerts = 0, churn = 0, pending = 0, below = 0;
+  for (const id of [...known.keys()]) {
+    if (current.has(id)) continue;                       // still listed under this id
     const info = known.get(id);
-    known.delete(id);
-    if (!info || newKeys.has(info.key)) continue; // reappeared as a new id → reprice/move, not a sale
+    if (!info) { known.delete(id); continue; }
+    if (currentNames.has(info.name)) {                   // same item still listed elsewhere → re-index/reprice
+      known.delete(id); misses.delete(id); churn++; continue;
+    }
+    const m = (misses.get(id) || 0) + 1;
+    if (m < CONFIRM_POLLS) { misses.set(id, m); pending++; continue; } // wait a poll — could be re-index lag
+    known.delete(id); misses.delete(id);                 // confirmed gone
     if (baseline) continue;
     const div = valueInDivine(info.amount, info.currency);
-    if (div == null || div < cfg.minDivine) { // below threshold or unpriceable → don't ping
-      skipped++;
-      if (div == null) console.log(`  · couldn't value "${info.name}" (${info.price}) — skipped`);
-      continue;
-    }
+    if (div == null || div < cfg.minDivine) { below++; continue; }
     await notify(`💰 <b>Sold / left market</b>\n${escapeHtml(info.name)} — ${escapeHtml(info.price)} (~${div.toFixed(2)} div)`);
     alerts++;
   }
-  console.log(`[${new Date().toISOString()}] listings=${ids.length} new=${fresh.length} gone=${gone.length} alerts=${alerts} below-threshold=${skipped}${baseline ? " (baseline)" : ""}`);
+  console.log(`[${new Date().toISOString()}] tracked=${current.size}/${total ?? "?"} alerts=${alerts} churn=${churn} pending=${pending} below=${below}${baseline ? " (baseline)" : ""}`);
   baseline = false;
 }
 
