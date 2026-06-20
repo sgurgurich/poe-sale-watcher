@@ -1,0 +1,48 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: poe-sale-watcher
+  namespace: apps
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: poe-sale-watcher
+  strategy:
+    type: Recreate   # single in-memory snapshot; don't run two at once
+  template:
+    metadata:
+      labels:
+        app: poe-sale-watcher
+    spec:
+      containers:
+        - name: watcher
+          image: ghcr.io/sgurgurich/poe-sale-watcher:latest
+          imagePullPolicy: Always
+          env:
+            # --- non-sensitive config: edit to taste ---
+            - name: GAME
+              value: "poe2"            # poe1 | poe2
+            - name: LEAGUE
+              value: "Runes of Aldur"  # exact league name
+            - name: POLL_SECONDS
+              value: "180"
+            # --- from the one-time Secret (kept out of git) ---
+            - name: ACCOUNT
+              valueFrom: { secretKeyRef: { name: poe-sale-watcher, key: ACCOUNT } }
+            - name: CONTACT
+              valueFrom: { secretKeyRef: { name: poe-sale-watcher, key: CONTACT } }
+            - name: TELEGRAM_TOKEN
+              valueFrom: { secretKeyRef: { name: poe-sale-watcher, key: TELEGRAM_TOKEN } }
+            - name: TELEGRAM_CHAT_ID
+              valueFrom: { secretKeyRef: { name: poe-sale-watcher, key: TELEGRAM_CHAT_ID } }
+            - name: POESESSID
+              valueFrom: { secretKeyRef: { name: poe-sale-watcher, key: POESESSID, optional: true } }
+          resources:
+            requests:
+              cpu: "10m"
+              memory: "32Mi"
+            limits:
+              cpu: "200m"
+              memory: "128Mi"
+      # GHCR package is public — node pulls anonymously, no imagePullSecret.

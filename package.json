@@ -1,0 +1,15 @@
+{
+  "name": "poe-sale-watcher",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Polls your Path of Exile trade listings and pings Telegram when one sells / leaves the market.",
+  "type": "module",
+  "main": "src/index.js",
+  "scripts": {
+    "start": "node src/index.js",
+    "dry-run": "node --env-file=.env src/index.js"
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}
